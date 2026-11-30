@@ -13,14 +13,14 @@ backtest checking every stage against what actually happened.
 | `fpl_hq/paths.py` | The single source of truth for every file location. Change the season here. |
 | `fpl_hq/gather/` | Fetching: FPL API players and fixtures, YouTube transcripts, web/RSS/Reddit text |
 | `fpl_hq/consensus/` | Opinion mining: LLM pipelines that turn transcripts and articles into player stances, plus Bradley-Terry rankings |
-| `fpl_hq/stats/` | Statistical analysis (form, fixtures, team strength). *Empty for now* |
+| `fpl_hq/stats/` | Statistical analysis: feasible players (minutes reliability), fixture run (team strength and upcoming opponents, with a robustness check) |
 | `fpl_hq/projections/` | Expected-points models. *Empty for now: to be extracted from `notebooks/research/expected_points.ipynb`* |
 | `fpl_hq/ml/` | Machine-learning models. *Empty for now* |
 | `fpl_hq/optimiser/` | PuLP squad selection and transfers: constraints, objective, squad state, runners |
 | `fpl_hq/backtest/` | Scores signals and models against final points |
 | `fpl_hq/reports/` | Deterministic consensus report and CSV |
 | `pipelines/` | Multi-step entry points that chain the stages together |
-| `apps/` | Streamlit tools (name-resolution review; future dashboard) |
+| `apps/` | Streamlit tools: `fpl_dashboard.py` (fixture run + feasible players), name-resolution review |
 | `notebooks/pipeline/` | Notebooks you run each week (statistics, transcripts, text) |
 | `notebooks/research/` | Exploration: expected points, neural network, old squad-selection notebook |
 | `tests/` | `pytest`: currently checks every module imports |
@@ -88,6 +88,17 @@ files inside `.venv` as hidden. Python then skips the editable-install `.pth` fi
    python -m fpl_hq.optimiser.run_dual_optimiser --gameweek N              # API ep_next vs custom gus_ep_next
    python pipelines/run_optimiser_week.py [N]                              # refresh data, then run the dual optimiser
    ```
+
+## Dashboard
+
+```zsh
+streamlit run apps/fpl_dashboard.py
+```
+
+- **Fixture run**: which teams have the easiest upcoming opponents, for attackers and for defenders, with tuners, a robustness check (how often each team stays on top as uncertain tuners are sampled) and each team's feasible players.
+- **Feasible players**: who played long minutes in their recent matches (default: 75+ in each of the last 5, one 60+ match forgiven), with search, team and position filters, your squad starred, and each player's fixture-run ease.
+
+Both pages read live FPL data. Finalised gameweeks are cached as `gwN/data/gw_N_live.json`.
 
 ## Backtesting
 
