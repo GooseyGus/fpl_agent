@@ -49,6 +49,23 @@ def rank_range(best: int, worst: int) -> str:
     return str(best) if best == worst else f"{best}–{worst}"
 
 
+def cell_score(cell: list[tuple], side: str, combined: bool) -> float:
+    """Colour score for one gameweek cell, around 1.00 = average.
+
+    Ease as is; combined values relative to the league average team (goals for
+    attackers, expected conceded for defenders, so higher is better either way).
+    """
+    if not cell:
+        return float("nan")
+    if not combined:
+        index = 2 if side == "att" else 3
+        return sum(c[index] for c in cell) / len(cell)
+    if side == "att":
+        return sum(c[4] for c in cell) / len(cell) / LEAGUE_AVERAGE
+    conceded = sum(-math.log(c[5]) for c in cell) / len(cell)
+    return LEAGUE_AVERAGE / conceded
+
+
 def tint(ease: float) -> str:
     """Green for easy fixtures, red for hard; 1.00 is neutral."""
     if ease is None or (isinstance(ease, float) and math.isnan(ease)):
@@ -75,10 +92,21 @@ with st.sidebar:
                       help="Below 1 weights nearer fixtures more.")
     metric = st.radio("Rate teams by", ["xg", "goals"], format_func={"xg": "xG", "goals": "Goals"}.get, horizontal=True,
                       help="Backtest: xG beats goals, mainly for rating defences.")
+    lookback = st.select_slider(
+        "Form lookback (gameweeks)", [3, 4, 5, 6, 8, 10, 13, 15, "Season"], value=fr.DEFAULT_LOOKBACK or "Season",
+        help="Rate teams on only their last N played gameweeks. Backtest (2018-19 to 2025-26, 3–15 GW lookbacks): "
+             "the whole season predicts best for every view; shorter lookbacks are steadily worse.",
+    )
     home_strength = st.slider("Home advantage strength", 0.0, 2.0, fr.DEFAULT_HOME_STRENGTH, step=0.1,
                               help="1 = as measured this season, 0 = ignore venue.")
     venue_weight = st.slider("Weight on opponent's own home/away record", 0.0, 1.0, fr.DEFAULT_VENUE_WEIGHT, step=0.05,
                              help="Backtest best: 0–0.2. Higher overfits.")
+    combined = st.radio(
+        "Rank by", [True, False], horizontal=True,
+        format_func={True: "Opponents + own team", False: "Opponents only"}.get,
+        help="Opponents only = ease. Opponents + own team = expected goals (attackers) or clean sheet "
+             "chance (defenders): an easy run is worth less to a team that can't score or leaks goals anyway.",
+    )
     st.header("Robustness")
     vary = st.multiselect(
         "Tuners to vary", list(fr.UNCERTAIN_RANGES), default=list(fr.UNCERTAIN_RANGES), format_func=TUNER_LABELS.get,
@@ -93,8 +121,10 @@ with st.sidebar:
     team_id = st.number_input("FPL team ID", value=DEFAULT_TEAM_ID, step=1)
 refresh_button()
 
-settings = fr.Settings(int(start), window, decay, metric, home_strength, venue_weight)
+settings = fr.Settings(int(start), window, decay, metric, home_strength, venue_weight, combined,
+                       lookback=None if lookback == "Season" else lookback)
 table, gameweeks = fr.fixture_run(data["matches"], data["upcoming"], data["teams"], settings)
+LEAGUE_AVERAGE = table["own_attack"].mean()  # average team's xG (or goals) per match
 robust = cached_robustness(data["matches"], data["upcoming"], data["teams"], settings, tuple(vary), samples) if vary else None
 
 matches, players = player_data()
@@ -108,12 +138,21 @@ for tab, side in zip(tabs, ("att", "def")):
     positions = ATTACK_POSITIONS if side == "att" else DEFENCE_POSITIONS
     own_column, own_label = ("own_attack", f"own {unit}/match") if side == "att" else ("own_conceded", f"own {unit} against")
     with tab:
-        st.caption(
-            f"Ranked by how many {unit} the opponents concede. Low own {unit} means the team may not cash in."
-            if side == "att"
-            else f"Ranked by how few {unit} the opponents create. High own {unit} against means clean sheets are unlikely anyway."
-        )
-        ranked = table.sort_values(side, ascending=False).reset_index(drop=True)
+        if side == "att":
+            st.caption(
+                f"Ranked by expected {unit} per match = own {unit}/match × ease (how much the opponents concede)."
+                if combined else
+                f"Ranked by how many {unit} the opponents concede. Low own {unit} means the team may not cash in."
+            )
+        else:
+            st.caption(
+                f"Ranked by clean sheet chance, from expected {unit} conceded = own {unit} against ÷ ease "
+                "(how little the opponents create)."
+                if combined else
+                f"Ranked by how few {unit} the opponents create. High own {unit} against means clean sheets are unlikely anyway."
+            )
+        rank_column = fr.RANK_COLUMNS[combined][side]
+        ranked = table.sort_values(rank_column, ascending=False).reset_index(drop=True)
         feasible_counts = feasible[feasible["position"].isin(positions)].groupby("team").size()
 
         display = pd.DataFrame({
@@ -122,21 +161,28 @@ for tab, side in zip(tabs, ("att", "def")):
             own_label: ranked[own_column].round(2),
             "feasible": ranked["team"].map(feasible_counts).fillna(0).astype(int),
         })
+        if side == "att":
+            display.insert(3, f"exp {unit}", ranked["goals"].round(2))
+        else:
+            display.insert(3, f"exp {unit} against", ranked["conceded"].round(2))
+            display.insert(4, "clean sheet", ranked["cs"] * 100)
+        # What the table (and the robustness ranks) are sorted on, for labels and column placement.
+        rank_label = {"att": "ease", "def": "ease"} if not combined else {"att": f"exp {unit}", "def": "clean sheet"}
         if robust is not None:
             stats = robust.loc[ranked["team"]].reset_index(drop=True)
-            display.insert(2, "#1", stats[f"{side}_top1"] * 100)
-            display.insert(3, "top 3", stats[f"{side}_top3"] * 100)
-            display.insert(4, "rank range", [rank_range(b, w) for b, w in zip(stats[f"{side}_best"], stats[f"{side}_worst"])])
+            after = display.columns.get_loc(rank_label[side]) + 1
+            display.insert(after, "#1", stats[f"{side}_top1"] * 100)
+            display.insert(after + 1, "top 3", stats[f"{side}_top3"] * 100)
+            display.insert(after + 2, "rank range", [rank_range(b, w) for b, w in zip(stats[f"{side}_best"], stats[f"{side}_worst"])])
         ease_values = pd.DataFrame(index=display.index)
         for gw in gameweeks:
             cells = ranked[f"GW{gw}"]
             display[f"GW{gw}"] = cells.apply(
                 lambda cell: " + ".join(f"{opp} ({'H' if home else 'a'})" for opp, home, *_ in cell) or "blank"
             )
-            index = 2 if side == "att" else 3
-            ease_values[f"GW{gw}"] = cells.apply(lambda cell: sum(c[index] for c in cell) / len(cell) if cell else float("nan"))
+            ease_values[f"GW{gw}"] = cells.apply(lambda cell: cell_score(cell, side, combined))
 
-        styler = display.style.format({"ease": "{:.2f}", own_label: "{:.2f}"})
+        styler = display.style.format({column: "{:.2f}" for column in display.columns if column.startswith(("ease", "own", "exp"))})
         styler = styler.apply(lambda column: ease_values[column.name].map(tint), subset=[f"GW{gw}" for gw in gameweeks])
         styler = styler.apply(lambda column: column.map(tint), subset=["ease"])
         st.dataframe(styler, hide_index=True, width="stretch", height=35 * 21 + 3,
@@ -145,12 +191,14 @@ for tab, side in zip(tabs, ("att", "def")):
                              help=f"Feasible {'/'.join(positions)} on this team (default minutes rule)"),
                          "#1": st.column_config.ProgressColumn(
                              format="%.0f%%", min_value=0, max_value=100,
-                             help="Share of robustness samples where this team ranks first"),
+                             help=f"Share of robustness samples where this team ranks first on {rank_label[side]}"),
                          "top 3": st.column_config.ProgressColumn(
                              format="%.0f%%", min_value=0, max_value=100,
-                             help="Share of robustness samples where this team ranks in the top 3"),
+                             help=f"Share of robustness samples where this team ranks in the top 3 on {rank_label[side]}"),
                          "rank range": st.column_config.TextColumn(
-                             help="Best and worst rank across the robustness samples"),
+                             help=f"Best and worst rank on {rank_label[side]} across the robustness samples"),
+                         "clean sheet": st.column_config.NumberColumn(
+                             format="%.0f%%", help="Average clean sheet chance per match (Poisson on expected conceded)"),
                      })
 
         if vary:
@@ -185,6 +233,10 @@ st.caption(
     "start, window and metric stay fixed because they are the question being asked. A team at #1 in nearly every "
     "sample is clearly best; a wide rank range means its place depends on the settings. "
     "Model: each team's attack and defence rated on season averages, adjusted for home/away. "
+    "Combined-view backtest (2018-19 to 2025-26, 5-GW windows): ranking teams by own × opponents correlates "
+    "with actual goals and clean sheets far better than opponents alone (rank correlation 0.46 vs 0.12 for attackers, "
+    "0.35 vs 0.13 for defenders, xG 2023-24 on) and beats own strength alone in about 60–70% of windows. "
+    "Weighting fixtures more or less than 1:1 with own strength made no reliable difference. "
     f"Ratings from {len(data['matches']) // 2} matches this season. Backtest 2016-17 to 2025-26: season-long "
     "ratings beat short form windows and lose little accuracy over 10 gameweeks, so window and decay are planning choices."
 )

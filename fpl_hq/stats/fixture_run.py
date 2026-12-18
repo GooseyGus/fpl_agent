@@ -10,6 +10,12 @@ Ported from the "Fixture Run Planner" artifact, including its backtest-chosen de
 (2016-17 to 2025-26: season-long ratings beat short form windows, xG beats goals,
 own-venue weight is best at 0-0.2).
 
+Ease ignores the team itself: an easy run is wasted on a side that can't score, or
+one that leaks goals anyway. The combined view multiplies the two, per fixture:
+expected goals = own attack x attacker ease; expected conceded = own conceded /
+defender ease, and clean sheet chance = exp(-expected conceded) (Poisson). Own
+ratings come from the season so far, so they still carry who each team has played.
+
 A robustness check re-runs the table with decay, home strength and venue weight
 sampled across plausible ranges, and reports how often each team stays on top.
 
@@ -19,6 +25,7 @@ sampled across plausible ranges, and reports how often each team stays on top.
 from __future__ import annotations
 
 import argparse
+import math
 import random
 from dataclasses import dataclass, replace
 from typing import Any
@@ -32,6 +39,7 @@ DEFAULT_DECAY = 1.0
 DEFAULT_METRIC = "xg"
 DEFAULT_HOME_STRENGTH = 1.0
 DEFAULT_VENUE_WEIGHT = 0.1
+DEFAULT_LOOKBACK: int | None = None  # gameweeks of form behind team ratings; None = whole season
 
 
 @dataclass
@@ -42,6 +50,12 @@ class Settings:
     metric: str = DEFAULT_METRIC  # "xg" or "goals"
     home_strength: float = DEFAULT_HOME_STRENGTH
     venue_weight: float = DEFAULT_VENUE_WEIGHT
+    combined: bool = False  # rank on opponents plus the team's own attack/defence
+    lookback: int | None = DEFAULT_LOOKBACK  # rate teams on their last N played gameweeks
+
+
+# Column each side is ranked on (higher is better), by `Settings.combined`.
+RANK_COLUMNS = {False: {"att": "att", "def": "def"}, True: {"att": "goals", "def": "cs"}}
 
 
 def team_matches(
@@ -92,7 +106,13 @@ class Model:
         self.avg = matches[self.f].mean()
         self.fac_home = matches.loc[matches["home"], self.f].mean() / self.avg
         self.fac_away = matches.loc[~matches["home"], self.f].mean() / self.avg
-        self.season = matches.groupby("team")[[self.f, self.a]].mean()
+        # League average and home advantage use every match; team ratings use the lookback.
+        season = matches.groupby("team")[[self.f, self.a]].mean()
+        if settings.lookback:
+            # Counted back from the latest played gameweek, so a later start doesn't shrink it.
+            matches = matches[matches["gw"] > matches["gw"].max() - settings.lookback]
+        # A team with no matches in the lookback falls back to its season rating.
+        self.season = matches.groupby("team")[[self.f, self.a]].mean().reindex(season.index).fillna(season)
         # Plain dicts: ease() runs hundreds of times per robustness check.
         self._season = self.season.to_dict("index")
         venue = matches.groupby(["team", "home"])[[self.f, self.a]].agg(["mean", "count"])
@@ -125,7 +145,9 @@ class Model:
 def fixture_run(
     matches: pd.DataFrame, upcoming: pd.DataFrame, teams: dict[int, dict[str, Any]], settings: Settings
 ) -> tuple[pd.DataFrame, list[int]]:
-    """One row per team with attacker and defender run ease, plus a fixture cell per gameweek.
+    """One row per team: attacker and defender run ease, the combined expected goals,
+    expected conceded and clean sheet chance, and a fixture cell per gameweek holding
+    (opponent, home, attacker ease, defender ease, expected goals, clean sheet chance).
 
     Returns the table and the gameweeks it covers.
     """
@@ -135,18 +157,29 @@ def fixture_run(
     total_weight = sum(weights.values())
 
     rows = {
-        team_id: {"att": 0.0, "def": 0.0, **{f"GW{gw}": [] for gw in gameweeks}} for team_id in teams
+        team_id: {"att": 0.0, "def": 0.0, "goals": 0.0, "conceded": 0.0, "cs": 0.0, **{f"GW{gw}": [] for gw in gameweeks}}
+        for team_id in teams
     }
+    own = model.season.to_dict("index")
     window_fixtures = upcoming[upcoming["gw"].isin(gameweeks)]
     for gw, home_team, away_team in zip(window_fixtures["gw"], window_fixtures["h"], window_fixtures["a"]):
         for team, opponent, home in ((home_team, away_team, True), (away_team, home_team, False)):
             attack, defence = model.ease(team, opponent, home)
-            rows[team]["att"] += weights[gw] * attack
-            rows[team]["def"] += weights[gw] * defence
-            rows[team][f"GW{gw}"].append((teams[opponent]["short_name"], home, attack, defence))
+            goals = own[team][model.f] * attack
+            conceded = own[team][model.a] / defence
+            clean_sheet = math.exp(-conceded)
+            row = rows[team]
+            for column, value in (("att", attack), ("def", defence), ("goals", goals), ("conceded", conceded), ("cs", clean_sheet)):
+                row[column] += weights[gw] * value
+            row[f"GW{gw}"].append((teams[opponent]["short_name"], home, attack, defence, goals, clean_sheet))
 
     table = pd.DataFrame.from_dict(rows, orient="index")
+    # Average per fixture (a double gameweek adds two fixtures; the weight sum counts gameweeks).
+    fixture_weight = {
+        team_id: sum(weights[gw] * len(row[f"GW{gw}"]) for gw in gameweeks) or 1 for team_id, row in rows.items()
+    }
     table[["att", "def"]] /= total_weight
+    table[["goals", "conceded", "cs"]] = table[["goals", "conceded", "cs"]].div(pd.Series(fixture_weight), axis=0)
     table.insert(0, "team", [teams[team_id]["short_name"] for team_id in table.index])
     table.insert(1, "team_name", [teams[team_id]["name"] for team_id in table.index])
     table["own_attack"] = model.season[model.f]
@@ -167,7 +200,10 @@ UNCERTAIN_RANGES = {
 def _ranks(matches: pd.DataFrame, upcoming: pd.DataFrame, teams: dict[int, dict[str, Any]], settings: Settings) -> pd.DataFrame:
     table, _ = fixture_run(matches, upcoming, teams, settings)
     table = table.set_index("team")
-    return pd.DataFrame({side: table[side].rank(ascending=False, method="min").astype(int) for side in ("att", "def")})
+    columns = RANK_COLUMNS[settings.combined]
+    return pd.DataFrame(
+        {side: table[columns[side]].rank(ascending=False, method="min").astype(int) for side in ("att", "def")}
+    )
 
 
 def robustness(
@@ -238,7 +274,7 @@ def format_cell(cell: list[tuple[str, bool, float, float]], side: str) -> str:
         return "blank"
     return " + ".join(
         f"{opp}({'H' if home else 'a'}) {attack if side == 'att' else defence:.2f}"
-        for opp, home, attack, defence in cell
+        for opp, home, attack, defence, *_ in cell
     )
 
 

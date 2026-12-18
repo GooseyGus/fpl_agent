@@ -104,7 +104,13 @@ Both pages read live FPL data. Finalised gameweeks are cached as `gwN/data/gw_N_
 
 ```zsh
 python -m fpl_hq.backtest.run_backtest
+python -m fpl_hq.backtest.fixture_run_backtest   # fixture run: opponents only vs own strength vs combined
+python -m fpl_hq.backtest.hot_players_backtest   # among the N most in-form players: form vs fixture
 ```
+
+The hot-players backtest found that across every player, form outweighs fixture. Among the
+top 10-20 players by form, fixture (own attack x opponent) predicts as well or better, and
+for defenders fixture wins at every level. Shortlist on form, then pick on fixture.
 
 This scores consensus, Bradley-Terry, and baseline signals (ownership, net transfers, form,
 form + fixture) against final points for every finished gameweek with extractions. Final
